@@ -102,6 +102,22 @@ class TorchTuckerLayer(TorchInnerLayer):
             keepdim=True,
         )
 
+    def em_accumulate(self):
+        # The gradient automatically accumulates for sum weights
+        pass
+
+    def em_step(self, step_size: float, pseudocount: float, alpha: float):
+        if list(self.parameters())[0].requires_grad:
+            weight = list(self.parameters())[0]
+
+            weight_grad = weight.grad.clamp(0.0)
+            unn_exp_weight = weight * weight_grad
+            exp_weight = (unn_exp_weight + pseudocount / self.weight.shape[-1]) / (
+                unn_exp_weight.sum(dim=-1, keepdim=True) + pseudocount
+            )
+
+            weight.data.lerp_(exp_weight, weight=step_size)
+
 
 class TorchCPTLayer(TorchInnerLayer):
     """The Candecomp transposed (CP-T) layer, which is the fusion of a sum layer and a Hadamard

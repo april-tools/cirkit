@@ -416,3 +416,17 @@ class TorchSumLayer(TorchInnerLayer):
                 empty = torch.empty(0, dtype=torch.long, device=sample_ids.device)
                 branches.append(ArityBranch(empty, empty, empty))
         return branches
+
+    def em_accumulate(self):
+        # The gradient automatically accumulate for sum weights
+        pass
+
+    def em_step(self, step_size: float, pseudocount: float, alpha: float):
+        weight = list(self.parameters())[0]
+        if not weight.requires_grad:
+            return
+        weight_grad = weight.grad.clamp(0.0)
+        unn_exp_weight = weight * weight_grad
+        exp_weight = (unn_exp_weight + pseudocount / self.weight.shape[-1]) / (
+            unn_exp_weight.sum(dim=-1, keepdim=True) + pseudocount
+        )
