@@ -292,9 +292,22 @@ class TorchExpFamilyLayer(TorchInputFunctionLayer, ABC):
     possibly-unnormalized log-likelihood. The second one is the ```log_partition_function```,
     used to compute the logarithm of the partition function."""
 
+    _em_cache_input: Tensor | None = None
+    _em_cache_output: Tensor | None = None
+
+    _em_numerator: Tensor | None = None
+    _em_denominator: Tensor | None = None
+
     def forward(self, x: Tensor) -> Tensor:
-        x = self.log_unnormalized_likelihood(x)
-        return self.semiring.map_from(x, LSESumSemiring)
+        out = self.log_unnormalized_likelihood(x)
+        out = self.semiring.map_from(out, LSESumSemiring)
+
+        if self._use_em and list(self.parameters())[0].requires_grad:
+            if out.requires_grad:
+                out.retain_grad()
+            self._em_cache_input = x
+            self._em_cache_output = out
+        return out
 
     def integrate(self) -> Tensor:
         log_partition = self.log_partition_function()
@@ -323,6 +336,47 @@ class TorchExpFamilyLayer(TorchInputFunctionLayer, ABC):
                 exponential family distributions.
         """
 
+    def _sufficient_statistic(self) -> Tensor:
+        """Compute sufficient statistics for each parameter
+
+        Returns:
+            Tensor with each paramater's sufficient statistic stacked along the last dimension
+
+        Raises:
+            NotImplementedError: Raised if the sufficient statistics is not implemented.
+        """
+        raise NotImplementedError(
+            f"Sufficient statistic is not implemented for {self.__class__.__name__}"
+        )
+
+    def _comp_em_numerator(self) -> Tensor:
+        """Compute the numerator of the EM update.
+
+        We allow the user to override this instead of just the computation of the sufficient statistic
+        as some layer, such as the Categorical layer, can use tricks to compute the numerator with
+        less memory."""
+        suff_stat = self._sufficient_statistic()
+        pl = self._em_cache_output.grad.unsqueeze(-1).clamp(0.0)
+        return torch.sum(suff_stat * pl, dim=1)
+
+    def em_accumulate(self):
+        with torch.no_grad():
+            if self._em_numerator is None:
+                self._em_numerator = self._comp_em_numerator()
+            else:
+                self._em_numerator += self._comp_em_numerator()
+
+        pl = self._em_cache_output.grad.clamp(0.0).unsqueeze(-1)
+        if self._em_denominator is None:
+            self._em_denominator = torch.sum(pl, dim=1)
+        else:
+            self._em_denominator += torch.sum(pl, dim=1)
+
+        # Updates have been computed so we need to reset the gradient
+        self.zero_grad()
+
+    def em_step(self, step_size: float, pseudocount: float, alpha: float):
+        raise NotImplementedError(f"EM step not implemented for {self.__class__.__name__}")
 
 class TorchCategoricalLayer(TorchExpFamilyLayer):
     """The Categorical distribution layer, parameterized by either probabilities or logits."""
@@ -469,26 +523,6 @@ class TorchCategoricalLayer(TorchExpFamilyLayer):
         sampled = distributions.Categorical(logits=selected_logits).sample()  # (P,)
         var_indices = self.scope_idx[folds, 0]
         samples[sample_ids, var_indices] = sampled.to(dtype=samples.dtype)
-
-    def _sufficient_statistic(self) -> Tensor:
-        stat = torch.nn.functional.one_hot(
-            self._em_cache_input.long(), num_classes=self.num_categories
-        ).squeeze(2)
-        return stat
-
-    def _comp_em_numerator(self) -> Tensor:
-        pl = self._em_cache_output.grad.clamp(0.0)
-        return torch.bmm(pl.permute(0, 2, 1), self._sufficient_statistic().type(pl.type()))
-
-    def em_step(self, step_size: float, pseudocount: float, alpha: float):
-        if list(self.parameters())[0].requires_grad:
-            exp_params = (self._em_numerator + pseudocount / self.num_categories) / (
-                self._em_denominator.squeeze(-1) + pseudocount
-            ).unsqueeze(-1)
-            list(self.parameters())[0].data.lerp_(exp_params, weight=step_size)
-            self._em_numerator = None
-            self._em_denominator = None
-
 
     def _sufficient_statistic(self) -> Tensor:
         stat = torch.nn.functional.one_hot(
