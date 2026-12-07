@@ -229,8 +229,7 @@ class ForwardSamplingQuery(Query):
             A pair (samples, mixture_samples), consisting of (i) an assignment to the observed
             variables the circuit is defined on, and (ii) the samples of the finitely-discrete
             latent variables associated to the sum units. The samples (i) are returned as a
-            tensor of shape (num_samples, num_variables). In backward mode `mixture_samples`
-            is always an empty list.
+            tensor of shape (num_samples, num_variables).
 
         Raises:
             ValueError: if the number of samples is not a positive number.

@@ -528,6 +528,24 @@ class TorchCategoricalLayer(TorchExpFamilyLayer):
         var_indices = self.scope_idx[folds, 0]
         samples[sample_ids, var_indices] = sampled.to(dtype=samples.dtype)
 
+    def _sufficient_statistic(self) -> Tensor:
+        stat = torch.nn.functional.one_hot(
+            self._em_cache_input.long(), num_classes=self.num_categories
+        ).squeeze(2)
+        return stat
+
+    def _comp_em_numerator(self) -> Tensor:
+        pl = self._em_cache_output.grad.clamp(0.0)
+        return torch.bmm(pl.permute(0, 2, 1), self._sufficient_statistic().type(pl.type()))
+
+    def em_step(self, step_size: float, pseudocount: float, alpha: float):
+        if list(self.parameters())[0].requires_grad:
+            exp_params = (self._em_numerator + pseudocount / self.num_categories) / (
+                self._em_denominator.squeeze(-1) + pseudocount
+            ).unsqueeze(-1)
+            list(self.parameters())[0].data.lerp_(exp_params, weight=step_size)
+            self._em_numerator = None
+            self._em_denominator = None
 
 class TorchBinomialLayer(TorchExpFamilyLayer):
     """The Binomial distribution layer.
