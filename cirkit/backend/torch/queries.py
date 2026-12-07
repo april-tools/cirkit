@@ -143,6 +143,11 @@ class IntegrateQuery(Query):
         if not torch.any(integration_mask).item():
             return output
         integration_output = layer.integrate()
+        if integration_output.dim() == 2:
+            # Some input layers return (F, Ko) rather than (F, 1, Ko): add the batch dimension,
+            # so that it broadcasts over the mask (F, B, Ko) instead of aligning F with B
+            integration_output = integration_output.unsqueeze(1)
+
         # Use the integration mask to select which output should be the result of
         # an integration operation, and which should not be
         # This is done in parallel for all folds, and regardless of whether the
@@ -388,8 +393,22 @@ class BackwardSamplingQuery(BackwardQuery):
         super().__init__()
         self._circuit = circuit
 
+    @staticmethod
+    def _forward_layer_fn(
+            layer: TorchLayer,
+            x: Tensor,
+            *,
+            integrate_vars_mask: Tensor,
+            layer_input: dict[TorchLayer, Tensor],
+    ) -> Tensor:
+        layer_input[layer] = x
+        return IntegrateQuery._layer_fn(layer, x, integrate_vars_mask=integrate_vars_mask)
+
     @torch.no_grad()
-    def __call__(self, num_samples: int = 1) -> Tensor:
+    def __call__(self,
+                 num_samples: int = 1,
+                 x: torch.Tensor | None = None,
+                 is_evidence: torch.Tensor | None = None) -> Tensor:
         """Sample a number of data points.
 
         Args:
@@ -405,6 +424,23 @@ class BackwardSamplingQuery(BackwardQuery):
             raise ValueError("The number of samples must be a positive number")
 
         device = next(self._circuit.parameters()).device
+
+        if x is not None and is_evidence is not None:
+            x = x.to(device=device)
+            is_evidence = is_evidence.to(device=device, dtype=torch.bool)
+
+            layer_input = {}
+            self._circuit.evaluate(
+                x,
+                module_fn=functools.partial(
+                    BackwardSamplingQuery._forward_layer_fn,
+                    integrate_vars_mask=~is_evidence,
+                    layer_input=layer_input
+                ),
+            )
+        else:
+            layer_input = None
+
         entries = list(self._circuit.address_book)
 
         selections: dict[int, BackwardSelection] = {}
@@ -435,10 +471,15 @@ class BackwardSamplingQuery(BackwardQuery):
                 entry.module.backward_sample(selection, samples)
             else:
                 assert isinstance(entry.module, TorchInnerLayer)
-                branches = entry.module.backward_sample(selection)
+                forward_input = layer_input[entry.module] if layer_input is not None else None
+                branches = entry.module.backward_sample(selection, forward_input)
                 for h, branch in enumerate(branches):
                     self._push_to_children(entry, branch, h, entries, selections)
 
             del selections[entry_idx]
+
+        # enforce conditioned
+        if layer_input is not None:
+            samples = torch.where(is_evidence, x, samples)
 
         return samples
