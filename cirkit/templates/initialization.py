@@ -288,6 +288,7 @@ def _parameter_from_probabilities(
     if activation in {"none", "positive-clamp"}:
         theta = probs * np.exp(rng.normal(0.0, config.noise_scale, size=probs.shape))
         theta = np.maximum(theta, POSITIVE_PARAMETER_MIN)
+        theta /= theta.sum(axis=-1, keepdims=True)
     else:
         positive = np.clip(probs, 1e-12, 1 - 1e-12 if activation == "sigmoid" else None)
         if activation == "softplus":
