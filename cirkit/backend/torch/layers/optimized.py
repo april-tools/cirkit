@@ -240,13 +240,34 @@ class TorchCPTLayer(TorchInnerLayer):
         unit_within = torch.distributions.Categorical(probs=selected_weights).sample()  # (P,)
         return [ArityBranch(sample_ids, folds, unit_within) for _ in range(self.arity)]
 
-    def backward_sample(self, selection: BackwardSelection) -> list[ArityBranch]:
+    def backward_sample(
+        self, selection: BackwardSelection, forward_input: Tensor | None = None
+    ) -> list[ArityBranch]:
         # CPT = fused product + sum: sample a unit, broadcast it to every arity slot.
         sample_ids, folds, units = selection
         weight = self.weight()
         param_folds = folds % weight.shape[0]
         selected_weights = weight[param_folds, units]  # (P, Ki)
-        unit_within = torch.distributions.Categorical(probs=selected_weights).sample()  # (P,)
+        if forward_input is None:
+            dist = torch.distributions.Categorical(probs=selected_weights)
+        else:
+            if forward_input.shape[2] != 1:
+                raise NotImplementedError(
+                    "Conditional backward sampling supports a single evidence assignment"
+                )
+            # forward_input: (F, H, 1, Ki) -> product over arity -> (F, Ki)
+            child_values = self.semiring.prod(forward_input[:, :, 0], dim=1, keepdim=False)
+            # Posterior over inputs: w[f, o, i] * prod_h c_{h,i}(evidence), up to normalization
+            if self.semiring is LSESumSemiring:
+                logits = torch.log(selected_weights) + child_values[folds]
+                dist = torch.distributions.Categorical(logits=logits)
+            elif self.semiring is SumProductSemiring:
+                dist = torch.distributions.Categorical(probs=selected_weights * child_values[folds])
+            else:
+                raise NotImplementedError(
+                    f"Conditional sampling is not supported for semiring {self.semiring}"
+                )
+        unit_within = dist.sample()  # (P,)
         return [ArityBranch(sample_ids, folds, unit_within) for _ in range(self.arity)]
 
 
