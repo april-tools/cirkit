@@ -240,6 +240,15 @@ class TorchCPTLayer(TorchInnerLayer):
         unit_within = torch.distributions.Categorical(probs=selected_weights).sample()  # (P,)
         return [ArityBranch(sample_ids, folds, unit_within) for _ in range(self.arity)]
 
+    def backward_sample(self, selection: BackwardSelection) -> list[ArityBranch]:
+        # CPT = fused product + sum: sample a unit, broadcast it to every arity slot.
+        sample_ids, folds, units = selection
+        weight = self.weight()
+        param_folds = folds % weight.shape[0]
+        selected_weights = weight[param_folds, units]  # (P, Ki)
+        unit_within = torch.distributions.Categorical(probs=selected_weights).sample()  # (P,)
+        return [ArityBranch(sample_ids, folds, unit_within) for _ in range(self.arity)]
+
 
 class TorchTensorDotLayer(TorchInnerLayer):
     r"""The tensor dot layer performs the following operations.

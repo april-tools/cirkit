@@ -547,6 +547,7 @@ class TorchCategoricalLayer(TorchExpFamilyLayer):
             self._em_numerator = None
             self._em_denominator = None
 
+
 class TorchBinomialLayer(TorchExpFamilyLayer):
     """The Binomial distribution layer.
 
