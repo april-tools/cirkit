@@ -154,7 +154,11 @@ class TorchHadamardLayer(TorchInnerLayer):
         if arity < 2:
             raise ValueError("The arity should be at least 2")
         super().__init__(
-            num_input_units, num_input_units, arity=arity, semiring=semiring, num_folds=num_folds
+            num_input_units,
+            num_input_units,
+            arity=arity,
+            semiring=semiring,
+            num_folds=num_folds,
         )
 
     @property
@@ -278,7 +282,11 @@ class TorchSumLayer(TorchInnerLayer):
         if arity < 1:
             raise ValueError("The arity must be a positive integer")
         super().__init__(
-            num_input_units, num_output_units, arity=arity, semiring=semiring, num_folds=num_folds
+            num_input_units,
+            num_output_units,
+            arity=arity,
+            semiring=semiring,
+            num_folds=num_folds,
         )
         if not self._valid_weight_shape(weight):
             raise ValueError(
