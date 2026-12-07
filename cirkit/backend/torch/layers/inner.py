@@ -385,10 +385,6 @@ class TorchSumLayer(TorchInnerLayer):
         if forward_input is None:
             dist = torch.distributions.Categorical(probs=selected_weights)
         else:
-            if forward_input.shape[2] != 1:
-                raise NotImplementedError(
-                    "Conditional backward sampling supports a single evidence assignment"
-                )
             # forward_input: (F, H, 1, Ki) -> (F, H * Ki), same input order as the weight
             child_values = forward_input.permute(0, 2, 1, 3).flatten(start_dim=2)[:, 0]
             # Posterior over inputs: w[f, o, i] * c_i(evidence), up to normalization

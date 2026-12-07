@@ -135,3 +135,12 @@ def test_query_conditional_backward_sampling(fold: bool, optimize: bool):
 
     ratios = empirical(samples[:, 1:], num_vars - 1)
     assert torch.allclose(ratios, cond, rtol=3e-2, atol=1e-3)
+
+    x = torch.randint(0, 2, size=(10, num_vars))
+    is_evidence = (torch.rand(x.shape) > 0.5).bool()
+
+    samples = query(x=x, is_evidence=is_evidence)
+    assert samples.shape == (10, num_vars)
+
+    samples = query(num_samples=10, x=x, is_evidence=is_evidence)
+    assert samples.shape == (10, 10, num_vars)

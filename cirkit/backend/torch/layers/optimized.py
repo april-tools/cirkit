@@ -267,10 +267,6 @@ class TorchCPTLayer(TorchInnerLayer):
         if forward_input is None:
             dist = torch.distributions.Categorical(probs=selected_weights)
         else:
-            if forward_input.shape[2] != 1:
-                raise NotImplementedError(
-                    "Conditional backward sampling supports a single evidence assignment"
-                )
             # forward_input: (F, H, 1, Ki) -> product over arity -> (F, Ki)
             child_values = self.semiring.prod(forward_input[:, :, 0], dim=1, keepdim=False)
             # Posterior over inputs: w[f, o, i] * prod_h c_{h,i}(evidence), up to normalization

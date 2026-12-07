@@ -3,6 +3,7 @@ from abc import ABC
 from collections.abc import Sequence
 
 import torch
+from PIL.ImageOps import expand
 from torch import Tensor
 
 from cirkit.backend.torch.circuits import TorchCircuit
@@ -428,6 +429,18 @@ class BackwardSamplingQuery(BackwardQuery):
             x = x.to(device=device)
             is_evidence = is_evidence.to(device=device, dtype=torch.bool)
 
+            if x.size(0) > 1 and num_samples > 1:
+                # we sample one set of variables for each evidence
+                # hence, to draw multiple samples for each evidence we duplicate evidences
+                # in memory
+                expanded = True
+                x = x.repeat_interleave(num_samples, 0)
+                is_evidence = is_evidence.repeat_interleave(num_samples, 0)
+                sample_size = x.size(0)
+            else:
+                expanded = False
+                sample_size = num_samples
+
             layer_input = {}
             self._circuit.evaluate(
                 x,
@@ -448,13 +461,13 @@ class BackwardSamplingQuery(BackwardQuery):
         output_entry = entries[-1]
         root_idx = output_entry.in_module_ids[0][0]
         selections[root_idx] = (
-            torch.arange(num_samples, dtype=torch.long, device=device),
-            torch.zeros(num_samples, dtype=torch.long, device=device),
-            torch.zeros(num_samples, dtype=torch.long, device=device),
+            torch.arange(sample_size, dtype=torch.long, device=device),
+            torch.zeros(sample_size, dtype=torch.long, device=device),
+            torch.zeros(sample_size, dtype=torch.long, device=device),
         )
 
         samples = torch.zeros(
-            num_samples,
+            sample_size,
             self._circuit.num_variables,
             dtype=torch.float64,
             device=device
@@ -479,6 +492,13 @@ class BackwardSamplingQuery(BackwardQuery):
 
         # enforce conditioned
         if layer_input is not None:
-            samples = torch.where(is_evidence, x, samples)
+            if x.size(0) == 1:
+                samples = torch.where(is_evidence.squeeze(), x.squeeze(), samples)
+            else:
+                samples = torch.where(is_evidence, x, samples)
+
+        if expanded:
+            # reshape circuit so it is (B, n_samples, variables)
+            samples = samples.view(-1, num_samples, self._circuit.num_variables)
 
         return samples
