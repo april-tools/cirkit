@@ -468,7 +468,7 @@ class TorchCategoricalLayer(TorchExpFamilyLayer):
         selected_logits = logits[param_folds, units]  # (P, C)
         sampled = distributions.Categorical(logits=selected_logits).sample()  # (P,)
         var_indices = self.scope_idx[folds, 0]
-        samples[sample_ids, var_indices] = sampled
+        samples[sample_ids, var_indices] = sampled.to(dtype=samples.dtype)
 
 
 class TorchBinomialLayer(TorchExpFamilyLayer):
