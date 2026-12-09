@@ -385,20 +385,22 @@ class TorchSumLayer(TorchInnerLayer):
         if forward_input is None:
             dist = torch.distributions.Categorical(probs=selected_weights)
         else:
-            # forward_input: (F, H, 1, Ki) -> (F, H * Ki), same input order as the weight
-            child_values = forward_input.permute(0, 2, 1, 3).flatten(start_dim=2)[:, 0]
-            # Posterior over inputs: w[f, o, i] * c_i(evidence), up to normalization
-            if self.semiring is LSESumSemiring:
-                logits = torch.log(selected_weights) + child_values[folds]
-                dist = torch.distributions.Categorical(logits=logits)
-            elif self.semiring is SumProductSemiring:
-                dist = torch.distributions.Categorical(probs=selected_weights * child_values[folds])
-            else:
-                raise NotImplementedError(
-                    f"Conditional sampling is not supported for semiring {self.semiring}"
-                )
-        input_idx = dist.sample()  # (P,)
+            # forward_input: (F, H, B, Ki) -> (F, B, H * Ki)
+            child_values = forward_input.permute(0, 2, 1, 3).flatten(start_dim=2)
 
+            if child_values.shape[1] == 1:
+                # with a single evidence all paths have the same forward info from batch 0
+                batch_idx = torch.zeros_like(sample_ids)
+            else:
+                # otherwise, we use the info from the corresponding child
+                batch_idx = sample_ids
+
+            path_values = child_values[folds, batch_idx]  # (P, H * Ki)
+            dist = torch.distributions.Categorical(
+                logits=torch.log(selected_weights) + LSESumSemiring.map_from(path_values, self.semiring)
+            )
+
+        input_idx = dist.sample()  # (P,)
         arity_branch = input_idx // self.num_input_units
         unit_within = input_idx % self.num_input_units
 

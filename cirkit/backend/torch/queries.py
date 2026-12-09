@@ -424,20 +424,20 @@ class BackwardSamplingQuery(BackwardQuery):
 
         device = next(self._circuit.parameters()).device
 
+        expanded = False
         if x is not None and is_evidence is not None:
             x = x.to(device=device)
             is_evidence = is_evidence.to(device=device, dtype=torch.bool)
 
-            if x.size(0) > 1 and num_samples > 1:
-                # we sample one set of variables for each evidence
-                # hence, to draw multiple samples for each evidence we duplicate evidences
-                # in memory
-                expanded = True
-                x = x.repeat_interleave(num_samples, 0)
-                is_evidence = is_evidence.repeat_interleave(num_samples, 0)
+            if x.size(0) > 1:
+                # duplicate evidences in memory
+                if num_samples > 1:
+                    expanded = True
+                    x = x.repeat_interleave(num_samples, 0)
+                    is_evidence = is_evidence.repeat_interleave(num_samples, 0)
+
                 sample_size = x.size(0)
             else:
-                expanded = False
                 sample_size = num_samples
 
             layer_input = {}
