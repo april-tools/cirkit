@@ -3,7 +3,6 @@ from abc import ABC
 from collections.abc import Sequence
 
 import torch
-from PIL.ImageOps import expand
 from torch import Tensor
 
 from cirkit.backend.torch.circuits import TorchCircuit
@@ -452,6 +451,7 @@ class BackwardSamplingQuery(BackwardQuery):
             )
         else:
             layer_input = None
+            sample_size = num_samples
 
         entries = list(self._circuit.address_book)
 
