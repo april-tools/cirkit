@@ -107,6 +107,25 @@ class TorchInputLayer(TorchLayer, ABC):
         """
         raise TypeError(f"Sampling is not supported for layers of type {type(self)}")
 
+    def backward_sample(
+        self,
+        selection: tuple[Tensor, Tensor, Tensor],
+        samples: Tensor,
+    ) -> None:
+        """Perform a top-down sampling step at this input layer, writing into `samples`.
+
+        Args:
+            selection: `(sample_ids, folds, units)` — the active paths reaching this layer.
+            samples: The `(num_samples, num_variables)` output buffer. The layer writes the
+                sampled value for variable `scope_idx[fold, 0]` at row `sample_ids[i]`.
+
+        Raises:
+            TypeError: If backward sampling is not supported by the layer.
+        """
+        raise TypeError(
+            f"Backward sampling not implemented for input layer {type(self).__name__}"
+        )
+
     def extra_repr(self) -> str:
         return (
             "  ".join(
@@ -164,9 +183,7 @@ class TorchConstantLayer(TorchInputLayer, ABC):
                 Defaults to [SumProductSemiring][cirkit.backend.torch.semiring.SumProductSemiring].
         """
         super().__init__(
-            torch.empty(size=(num_folds, 0), dtype=torch.int64),
-            num_output_units,
-            semiring=semiring,
+            torch.empty(size=(num_folds, 0), dtype=torch.int64), num_output_units, semiring=semiring
         )
 
     def __call__(self, batch_size: int) -> Tensor:
@@ -361,7 +378,6 @@ class TorchExpFamilyLayer(TorchInputFunctionLayer, ABC):
     def em_step(self, step_size: float, pseudocount: float, alpha: float):
         raise NotImplementedError(f"EM step not implemented for {self.__class__.__name__}")
 
-
 class TorchCategoricalLayer(TorchExpFamilyLayer):
     """The Categorical distribution layer, parameterized by either probabilities or logits."""
 
@@ -472,8 +488,7 @@ class TorchCategoricalLayer(TorchExpFamilyLayer):
         if self.logits is None:
             assert self.probs is not None
             return torch.zeros(
-                size=(self.num_folds, 1, self.num_output_units),
-                device=self.probs.device,
+                size=(self.num_folds, 1, self.num_output_units), device=self.probs.device
             )
         logits = self.logits()
         return torch.logsumexp(logits, dim=2)
@@ -490,6 +505,24 @@ class TorchCategoricalLayer(TorchExpFamilyLayer):
         samples = dist.sample((num_samples,))
         samples = samples.permute(1, 2, 0)  # (F, K, N)
         return samples
+
+    def backward_sample(
+        self,
+        selection: tuple[Tensor, Tensor, Tensor],
+        samples: Tensor,
+    ) -> None:
+        sample_ids, folds, units = selection
+        if self.logits is None:
+            assert self.probs is not None
+            logits = torch.log(self.probs())
+        else:
+            logits = self.logits()
+        # Shared-parameter layers replicate `logits` across folds — collapse fold index.
+        param_folds = folds % logits.shape[0]
+        selected_logits = logits[param_folds, units]  # (P, C)
+        sampled = distributions.Categorical(logits=selected_logits).sample()  # (P,)
+        var_indices = self.scope_idx[folds, 0]
+        samples[sample_ids, var_indices] = sampled.to(dtype=samples.dtype)
 
     def _sufficient_statistic(self) -> Tensor:
         stat = torch.nn.functional.one_hot(
@@ -761,17 +794,25 @@ class TorchGaussianLayer(TorchExpFamilyLayer):
         samples = samples.permute(1, 2, 0)  # (F, K, N)
         return samples
 
-    def _sufficient_statistic(self) -> Tensor:
-        return torch.stack((self._em_cache_input, self._em_cache_input**2), dim=-1)
+    def backward_sample(
+        self,
+        selection: tuple[Tensor, Tensor, Tensor],
+        samples: Tensor,
+    ) -> None:
+        sample_ids, folds, units = selection
 
-    def em_step(self, step_size: float, pseudocount: float, alpha: float):
-        if list(self.parameters())[0].requires_grad:
-            exp_params = self._em_numerator / self._em_denominator.clamp(min=alpha)
-            mean, stdev = list(self.parameters())
-            new_mean = exp_params[..., 0]
-            new_stddev = torch.sqrt((exp_params[..., 1] - exp_params[..., 0] ** 2).clamp(min=alpha))
-            mean.data.lerp_(new_mean, weight=step_size)
-            stdev.data.lerp_(new_stddev, weight=step_size)
+        mean = self.mean()
+        var = self.stddev()
+
+        param_folds = folds % mean.shape[0]
+
+        selected_means = mean[param_folds, units]
+        selected_var = var[param_folds, units]
+
+        sampled = distributions.Normal(loc=selected_means, scale=selected_var).sample()  # (P,)
+
+        var_indices = self.scope_idx[folds, 0]
+        samples[sample_ids, var_indices] = sampled.to(dtype=samples.dtype)
 
 
 class TorchConstantValueLayer(TorchConstantLayer):

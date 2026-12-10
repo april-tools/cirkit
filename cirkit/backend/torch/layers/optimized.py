@@ -5,9 +5,9 @@ import einops as E
 import torch
 from torch import Tensor
 
-from cirkit.backend.torch.layers.inner import TorchInnerLayer
+from cirkit.backend.torch.layers.inner import ArityBranch, BackwardSelection, TorchInnerLayer
 from cirkit.backend.torch.parameters.parameter import TorchParameter
-from cirkit.backend.torch.semiring import Semiring
+from cirkit.backend.torch.semiring import LSESumSemiring, Semiring, SumProductSemiring
 
 
 class TorchTuckerLayer(TorchInnerLayer):
@@ -101,6 +101,22 @@ class TorchTuckerLayer(TorchInnerLayer):
             dim=-1,
             keepdim=True,
         )
+
+    def em_accumulate(self):
+        # The gradient automatically accumulates for sum weights
+        pass
+
+    def em_step(self, step_size: float, pseudocount: float, alpha: float):
+        if list(self.parameters())[0].requires_grad:
+            weight = list(self.parameters())[0]
+
+            weight_grad = weight.grad.clamp(0.0)
+            unn_exp_weight = weight * weight_grad
+            exp_weight = (unn_exp_weight + pseudocount / self.weight.shape[-1]) / (
+                unn_exp_weight.sum(dim=-1, keepdim=True) + pseudocount
+            )
+
+            weight.data.lerp_(exp_weight, weight=step_size)
 
 
 class TorchCPTLayer(TorchInnerLayer):
@@ -201,21 +217,70 @@ class TorchCPTLayer(TorchInnerLayer):
         x = torch.gather(x, dim=1, index=mixing_indices)
         return x, mixing_samples
 
-    def em_accumulate(self):
-        # The gradient automatically accumulates for sum weights
-        pass
+    def backward_sample(
+        self, selection: BackwardSelection, forward_input: Tensor | None = None
+    ) -> list[ArityBranch]:
+        # CPT = fused product + sum: sample a unit, broadcast it to every arity slot.
+        sample_ids, folds, units = selection
+        weight = self.weight()
+        param_folds = folds % weight.shape[0]
+        selected_weights = weight[param_folds, units]  # (P, Ki)
+        if forward_input is None:
+            dist = torch.distributions.Categorical(probs=selected_weights)
+        else:
+            if forward_input.shape[2] != 1:
+                raise NotImplementedError(
+                    "Conditional backward sampling supports a single evidence assignment"
+                )
+            # forward_input: (F, H, 1, Ki) -> product over arity -> (F, Ki)
+            child_values = self.semiring.prod(forward_input[:, :, 0], dim=1, keepdim=False)
+            # Posterior over inputs: w[f, o, i] * prod_h c_{h,i}(evidence), up to normalization
+            if self.semiring is LSESumSemiring:
+                logits = torch.log(selected_weights) + child_values[folds]
+                dist = torch.distributions.Categorical(logits=logits)
+            elif self.semiring is SumProductSemiring:
+                dist = torch.distributions.Categorical(probs=selected_weights * child_values[folds])
+            else:
+                raise NotImplementedError(
+                    f"Conditional sampling is not supported for semiring {self.semiring}"
+                )
+        unit_within = dist.sample()  # (P,)
+        return [ArityBranch(sample_ids, folds, unit_within) for _ in range(self.arity)]
 
-    def em_step(self, step_size: float, pseudocount: float, alpha: float):
-        if list(self.parameters())[0].requires_grad:
-            weight = list(self.parameters())[0]
+    def backward_sample(self, selection: BackwardSelection) -> list[ArityBranch]:
+        # CPT = fused product + sum: sample a unit, broadcast it to every arity slot.
+        sample_ids, folds, units = selection
+        weight = self.weight()
+        param_folds = folds % weight.shape[0]
+        selected_weights = weight[param_folds, units]  # (P, Ki)
+        unit_within = torch.distributions.Categorical(probs=selected_weights).sample()  # (P,)
+        return [ArityBranch(sample_ids, folds, unit_within) for _ in range(self.arity)]
 
-            weight_grad = weight.grad.clamp(0.0)
-            unn_exp_weight = weight * weight_grad
-            exp_weight = (unn_exp_weight + pseudocount / self.weight.shape[-1]) / (
-                unn_exp_weight.sum(dim=-1, keepdim=True) + pseudocount
-            )
-
-            weight.data.lerp_(exp_weight, weight=step_size)
+    def backward_sample(
+        self, selection: BackwardSelection, forward_input: Tensor | None = None
+    ) -> list[ArityBranch]:
+        # CPT = fused product + sum: sample a unit, broadcast it to every arity slot.
+        sample_ids, folds, units = selection
+        weight = self.weight()
+        param_folds = folds % weight.shape[0]
+        selected_weights = weight[param_folds, units]  # (P, Ki)
+        if forward_input is None:
+            dist = torch.distributions.Categorical(probs=selected_weights)
+        else:
+            # forward_input: (F, H, 1, Ki) -> product over arity -> (F, Ki)
+            child_values = self.semiring.prod(forward_input[:, :, 0], dim=1, keepdim=False)
+            # Posterior over inputs: w[f, o, i] * prod_h c_{h,i}(evidence), up to normalization
+            if self.semiring is LSESumSemiring:
+                logits = torch.log(selected_weights) + child_values[folds]
+                dist = torch.distributions.Categorical(logits=logits)
+            elif self.semiring is SumProductSemiring:
+                dist = torch.distributions.Categorical(probs=selected_weights * child_values[folds])
+            else:
+                raise NotImplementedError(
+                    f"Conditional sampling is not supported for semiring {self.semiring}"
+                )
+        unit_within = dist.sample()  # (P,)
+        return [ArityBranch(sample_ids, folds, unit_within) for _ in range(self.arity)]
 
 
 class TorchTensorDotLayer(TorchInnerLayer):

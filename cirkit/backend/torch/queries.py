@@ -6,7 +6,14 @@ import torch
 from torch import Tensor
 
 from cirkit.backend.torch.circuits import TorchCircuit
-from cirkit.backend.torch.layers import TorchInnerLayer, TorchInputLayer, TorchLayer
+from cirkit.backend.torch.graph.modules import AddressBookEntry
+from cirkit.backend.torch.layers import (
+    ArityBranch,
+    BackwardSelection,
+    TorchInnerLayer,
+    TorchInputLayer,
+    TorchLayer,
+)
 from cirkit.utils.scope import Scope
 
 
@@ -136,6 +143,11 @@ class IntegrateQuery(Query):
         if not torch.any(integration_mask).item():
             return output
         integration_output = layer.integrate()
+        if integration_output.dim() == 2:
+            # Some input layers return (F, Ko) rather than (F, 1, Ko): add the batch dimension,
+            # so that it broadcasts over the mask (F, B, Ko) instead of aligning F with B
+            integration_output = integration_output.unsqueeze(1)
+
         # Use the integration mask to select which output should be the result of
         # an integration operation, and which should not be
         # This is done in parallel for all folds, and regardless of whether the
@@ -184,10 +196,10 @@ class IntegrateQuery(Query):
         return mask
 
 
-class SamplingQuery(Query):
-    """The sampling query object."""
+class ForwardSamplingQuery(Query):
+    """The forward sampling query object."""
 
-    def __init__(self, circuit: TorchCircuit) -> None:
+    def __init__(self, circuit: TorchCircuit, backward: bool = False) -> None:
         """Initialize a sampling query object. Currently, only sampling from the joint distribution
             is supported, i.e., sampling won't work in the case of circuits obtained by
             marginalization, or by observing evidence. Conditional sampling is currently not
@@ -195,7 +207,6 @@ class SamplingQuery(Query):
 
         Args:
             circuit: The circuit to sample from.
-
         Raises:
             ValueError: If the circuit to sample from is not normalised.
         """
@@ -273,3 +284,221 @@ class SamplingQuery(Query):
         fold_idx = torch.arange(samples.shape[0], device=samples.device)
         padded_samples[fold_idx, :, :, scope_idx.squeeze(dim=1)] = samples
         return padded_samples
+
+
+class BackwardQuery(Query):
+    """General backward query"""
+
+    @staticmethod
+    def _push_to_children(
+            entry: AddressBookEntry[TorchLayer],
+            branch: ArityBranch,
+            h: int,
+            entries: list[AddressBookEntry],
+            selections: dict[int, BackwardSelection],
+    ) -> None:
+        """Translate `branch` (active at arity slot h) into a child entry selection."""
+        if branch.sample_ids.numel() == 0:
+            return
+
+        fold_idx_h = entry.in_fold_idx[0]
+        in_layer_ids = entry.in_module_ids[0]
+
+        # Compute the child concat-fold (index into the concatenation of all children's folds)
+        # for each path in `branch`, based on the shape of in_fold_idx.
+        if isinstance(fold_idx_h, tuple):
+            if fold_idx_h == (None,):
+                # unsqueeze dim=0: parent has 1 fold; arity slot h reads child concat-fold = h.
+                child_concat = torch.full_like(branch.folds, h)
+            else:
+                # (slice(None), None): arity is 1; concat-fold = parent fold.
+                child_concat = branch.folds
+        elif isinstance(fold_idx_h, Tensor):
+            if fold_idx_h.shape[1] == 1 and entry.module.arity == 1:
+                child_concat = fold_idx_h[branch.folds, 0]
+            else:
+                child_concat = fold_idx_h[branch.folds, h]
+        else:
+            raise RuntimeError(f"Unexpected in_fold_idx element type: {type(fold_idx_h)}")
+
+        # Dispatch the concat-fold across children.
+        if len(in_layer_ids) == 1:
+            BackwardQuery._append_selection(
+                selections,
+                in_layer_ids[0],
+                branch.sample_ids,
+                child_concat,
+                branch.units,
+            )
+            return
+
+        offset = 0
+        for mid in in_layer_ids:
+            n_folds = entries[mid].module.num_folds
+            mask = (child_concat >= offset) & (child_concat < offset + n_folds)
+            if mask.any():
+                idx = mask.nonzero(as_tuple=True)[0]
+                BackwardQuery._append_selection(
+                    selections,
+                    mid,
+                    branch.sample_ids[idx],
+                    child_concat[idx] - offset,
+                    branch.units[idx],
+                )
+            offset += n_folds
+
+    @staticmethod
+    def _append_selection(
+            selections: dict[int, BackwardSelection],
+            mid: int,
+            sample_ids: Tensor,
+            folds: Tensor,
+            units: Tensor,
+    ) -> None:
+        if mid in selections:
+            old_s, old_f, old_u = selections[mid]
+            selections[mid] = (
+                torch.cat([old_s, sample_ids]),
+                torch.cat([old_f, folds]),
+                torch.cat([old_u, units]),
+            )
+        else:
+            selections[mid] = (sample_ids, folds, units)
+
+
+class BackwardSamplingQuery(BackwardQuery):
+    """The backward sampling query object."""
+
+    def __init__(self, circuit: TorchCircuit) -> None:
+        """Initialize a sampling query object. Currently, only sampling from the joint distribution
+            is supported, i.e., sampling won't work in the case of circuits obtained by
+            marginalization, or by observing evidence. Conditional sampling is currently not
+            implemented. use top-down (backward) ancestral sampling: walk the address
+            book in reverse from the root and at each layer track only the active paths
+            (via each layer's `backward_sample` method).
+
+        Args:
+            circuit: The circuit to sample from.
+
+        Raises:
+            ValueError: If the circuit to sample from is not normalised.
+        """
+        if not circuit.properties.smooth or not circuit.properties.decomposable:
+            raise ValueError(
+                f"The circuit to sample from must be smooth and decomposable, "
+                f"but found {circuit.properties}"
+            )
+        # TODO: add a check to verify the circuit is monotonic and normalized?
+        super().__init__()
+        self._circuit = circuit
+
+    @staticmethod
+    def _forward_layer_fn(
+            layer: TorchLayer,
+            x: Tensor,
+            *,
+            integrate_vars_mask: Tensor,
+            layer_input: dict[TorchLayer, Tensor],
+    ) -> Tensor:
+        layer_input[layer] = x
+        return IntegrateQuery._layer_fn(layer, x, integrate_vars_mask=integrate_vars_mask)
+
+    @torch.no_grad()
+    def __call__(self,
+                 num_samples: int = 1,
+                 x: torch.Tensor | None = None,
+                 is_evidence: torch.Tensor | None = None) -> Tensor:
+        """Sample a number of data points.
+
+        Args:
+            num_samples: The number of samples to return.
+
+        Return:
+            An assignment to the observed variables the circuit is defined on.
+
+        Raises:
+            ValueError: if the number of samples is not a positive number.
+        """
+        if num_samples <= 0:
+            raise ValueError("The number of samples must be a positive number")
+
+        device = next(self._circuit.parameters()).device
+
+        expanded = False
+        if x is not None and is_evidence is not None:
+            x = x.to(device=device)
+            is_evidence = is_evidence.to(device=device, dtype=torch.bool)
+
+            if x.size(0) > 1:
+                # duplicate evidences in memory
+                if num_samples > 1:
+                    expanded = True
+                    x = x.repeat_interleave(num_samples, 0)
+                    is_evidence = is_evidence.repeat_interleave(num_samples, 0)
+
+                sample_size = x.size(0)
+            else:
+                sample_size = num_samples
+
+            layer_input = {}
+            self._circuit.evaluate(
+                x,
+                module_fn=functools.partial(
+                    BackwardSamplingQuery._forward_layer_fn,
+                    integrate_vars_mask=~is_evidence,
+                    layer_input=layer_input
+                ),
+            )
+        else:
+            layer_input = None
+            sample_size = num_samples
+
+        entries = list(self._circuit.address_book)
+
+        selections: dict[int, BackwardSelection] = {}
+
+        # Initialize root: all N samples start at fold=0, unit=0.
+        output_entry = entries[-1]
+        root_idx = output_entry.in_module_ids[0][0]
+        selections[root_idx] = (
+            torch.arange(sample_size, dtype=torch.long, device=device),
+            torch.zeros(sample_size, dtype=torch.long, device=device),
+            torch.zeros(sample_size, dtype=torch.long, device=device),
+        )
+
+        samples = torch.zeros(
+            sample_size,
+            self._circuit.num_variables,
+            dtype=torch.float64,
+            device=device
+        )
+
+        for entry_idx in range(len(entries) - 2, -1, -1):
+            entry = entries[entry_idx]
+            if entry.module is None or entry_idx not in selections:
+                continue
+            selection = selections[entry_idx]
+
+            if isinstance(entry.module, TorchInputLayer):
+                entry.module.backward_sample(selection, samples)
+            else:
+                assert isinstance(entry.module, TorchInnerLayer)
+                forward_input = layer_input[entry.module] if layer_input is not None else None
+                branches = entry.module.backward_sample(selection, forward_input)
+                for h, branch in enumerate(branches):
+                    self._push_to_children(entry, branch, h, entries, selections)
+
+            del selections[entry_idx]
+
+        # enforce conditioned
+        if layer_input is not None:
+            if x.size(0) == 1:
+                samples = torch.where(is_evidence.squeeze(), x.squeeze(), samples)
+            else:
+                samples = torch.where(is_evidence, x, samples)
+
+        if expanded:
+            # reshape circuit so it is (B, n_samples, variables)
+            samples = samples.view(-1, num_samples, self._circuit.num_variables)
+
+        return samples
